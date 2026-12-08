@@ -1,0 +1,6 @@
+{
+  "name": "ANWAR AI TRADING PRO",
+  "description": "Complete AI HFT Scalping System for Android & MT5 with M1 Candle Scalping, Live Trading Chart, Risk Management, and EA Bridge.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
