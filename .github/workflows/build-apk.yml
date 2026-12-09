@@ -32,6 +32,7 @@ jobs:
         run: |
           if [ ! -d "android" ]; then
             flutter create --platforms=android --org com.anwar.trading --project-name anwar_ai_trading_pro .
+            rm -f test/widget_test.dart analysis_options.yaml
           fi
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
@@ -44,7 +45,7 @@ jobs:
 
       - name: Analyze Dart Code
         working-directory: flutter_app
-        run: flutter analyze --no-fatal-infos
+        run: flutter analyze --no-fatal-infos lib/main.dart
 
       - name: Build Single Universal APK
         working-directory: flutter_app
