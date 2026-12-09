@@ -80,7 +80,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 ),
                 borderRadius: BorderRadius.circular(16),
                 border: Border.all(
-                  color: const Color(0xFFD4AF37).withValues(alpha: 0.35),
+                  color: const Color(0x59D4AF37),
                 ),
               ),
               child: Column(
@@ -128,7 +128,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     : 'Paused',
               ),
               value: autoTrading,
-              activeThumbColor: const Color(0xFFD4AF37),
+              activeColor: const Color(0xFFD4AF37),
               onChanged: (val) {
                 setState(() {
                   autoTrading = val;
@@ -139,7 +139,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
               title: const Text('Auto Lot & Account Manager'),
               subtitle: const Text('Dynamic 1% risk sizing & 1:2 Auto TP'),
               value: autoLot && autoSlTp,
-              activeThumbColor: const Color(0xFFD4AF37),
+              activeColor: const Color(0xFFD4AF37),
               onChanged: (val) {
                 setState(() {
                   autoLot = val;
