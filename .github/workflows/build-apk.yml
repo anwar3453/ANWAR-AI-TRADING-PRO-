@@ -33,17 +33,29 @@ jobs:
           if [ ! -d "android" ]; then
             flutter create --platforms=android --org com.anwar.trading --project-name anwar_ai_trading_pro .
           fi
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
+            sed -i 's/<application/<uses-permission android:name="android.permission.INTERNET"\/>\n    <application/' "$MANIFEST"
+          fi
 
       - name: Install Dependencies
         working-directory: flutter_app
         run: flutter pub get
 
-      - name: Build APK Release
+      - name: Analyze Dart Code
         working-directory: flutter_app
-        run: flutter build apk --release --split-per-abi
+        run: flutter analyze --no-fatal-infos
 
-      - name: Upload APK Artifact
+      - name: Build Single Universal APK
+        working-directory: flutter_app
+        run: flutter build apk --release
+
+      - name: Rename Universal APK
+        working-directory: flutter_app
+        run: cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/ANWAR-AI-TRADING-PRO.apk
+
+      - name: Upload Single APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: anwar-ai-trading-pro-apk
-          path: flutter_app/build/app/outputs/flutter-apk/*.apk
+          name: ANWAR-AI-TRADING-PRO-APK
+          path: flutter_app/build/app/outputs/flutter-apk/ANWAR-AI-TRADING-PRO.apk
