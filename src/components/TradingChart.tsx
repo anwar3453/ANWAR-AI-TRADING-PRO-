@@ -27,6 +27,8 @@ export interface ChartIndicators {
   entry: number;
   sl: number;
   tp: number;
+  macdHist?: number;
+  setupQuality?: 'A+' | 'A' | 'WAIT';
   rationale?: string;
 }
 

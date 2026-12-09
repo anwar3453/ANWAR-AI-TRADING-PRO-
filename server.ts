@@ -2,8 +2,93 @@ import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
+import fs from 'fs';
+import path from 'path';
+import zlib from 'zlib';
 
 dotenv.config();
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildZipArchive(entries: Array<{ name: string; content: Buffer | string }>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name.replace(/^\/+/, ''), 'utf8');
+    const rawBuf = Buffer.isBuffer(entry.content) ? entry.content : Buffer.from(entry.content, 'utf8');
+    const compressedBuf = zlib.deflateRawSync(rawBuf);
+    const crc = crc32(rawBuf);
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0x0800, 6);
+    localHeader.writeUInt16LE(8, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0, 12);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(compressedBuf.length, 18);
+    localHeader.writeUInt32LE(rawBuf.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0x0800, 8);
+    centralHeader.writeUInt16LE(8, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(0, 14);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(compressedBuf.length, 20);
+    centralHeader.writeUInt32LE(rawBuf.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+
+    localParts.push(localHeader, nameBuf, compressedBuf);
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + compressedBuf.length;
+  }
+
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
 
 interface Candle {
   time: number; // unix seconds
@@ -226,7 +311,79 @@ function calcATR(candles: Candle[], period = 14): number {
   return sum / trs.length;
 }
 
-function computeIndicatorsAndSignal(candles: Candle[], symbol: string, stopLossPips: number, takeProfitPips: number) {
+function calcMACD(closes: number[]) {
+  if (closes.length < 30) {
+    return { macd: 0, signal: 0, hist: 0, prevHist: 0 };
+  }
+  const ema12 = calcEMAArray(closes, 12);
+  const ema26 = calcEMAArray(closes, 26);
+  const macdLine = closes.map((_, i) => ema12[i] - ema26[i]);
+  const signalLine = calcEMAArray(macdLine, 9);
+  const last = closes.length - 1;
+  const prev = Math.max(0, last - 1);
+  return {
+    macd: macdLine[last],
+    signal: signalLine[last],
+    hist: macdLine[last] - signalLine[last],
+    prevHist: macdLine[prev] - signalLine[prev],
+  };
+}
+
+function computeAutoSlTp(
+  entry: number,
+  side: 'BUY' | 'SELL',
+  ema50: number,
+  atr: number,
+  symbol: string,
+  autoSlTp: boolean,
+  stopLossPips: number,
+  takeProfitPips: number
+) {
+  const cfg = SYMBOL_CONFIG[symbol] || SYMBOL_CONFIG.XAUUSD;
+  if (!autoSlTp) {
+    const slDist = Math.max(stopLossPips * cfg.pipSize, atr * 1.4);
+    const tpDist = Math.max(takeProfitPips * cfg.pipSize, atr * 2.2);
+    const sl = side === 'SELL' ? Number((entry + slDist).toFixed(cfg.decimals)) : Number((entry - slDist).toFixed(cfg.decimals));
+    const tp = side === 'SELL' ? Number((entry - tpDist).toFixed(cfg.decimals)) : Number((entry + tpDist).toFixed(cfg.decimals));
+    return { sl, tp, slDist, tpDist };
+  }
+
+  // Automatic SL strictly beyond EMA 50 (below EMA 50 for BUY, above EMA 50 for SELL)
+  const ema50Buffer = Math.max(atr * 0.45, cfg.pipSize * 4);
+  const minSlDist = Math.max(atr * 0.9, cfg.pipSize * 8);
+  const maxSlDist = Math.max(atr * 4.5, cfg.pipSize * 65);
+
+  let sl: number;
+  if (side === 'BUY') {
+    const belowEma50 = ema50 - ema50Buffer;
+    const minValid = entry - maxSlDist;
+    const maxValid = entry - minSlDist;
+    sl = Number(Math.min(maxValid, Math.max(minValid, belowEma50)).toFixed(cfg.decimals));
+  } else {
+    const aboveEma50 = ema50 + ema50Buffer;
+    const minValid = entry + minSlDist;
+    const maxValid = entry + maxSlDist;
+    sl = Number(Math.max(minValid, Math.min(maxValid, aboveEma50)).toFixed(cfg.decimals));
+  }
+
+  const slDist = Math.abs(entry - sl);
+  // Automatic 1:2 Risk-to-Reward Take Profit
+  const tpDist = slDist * 2.0;
+  const tp =
+    side === 'BUY'
+      ? Number((entry + tpDist).toFixed(cfg.decimals))
+      : Number((entry - tpDist).toFixed(cfg.decimals));
+  return { sl, tp, slDist, tpDist };
+}
+
+function computeIndicatorsAndSignal(
+  candles: Candle[],
+  symbol: string,
+  stopLossPips: number,
+  takeProfitPips: number,
+  minConfidence = 80,
+  autoSlTp = true
+) {
   const cfg = SYMBOL_CONFIG[symbol] || SYMBOL_CONFIG.XAUUSD;
   const closes = candles.map((c) => c.close);
   const ema9Arr = calcEMAArray(closes, 9);
@@ -236,65 +393,137 @@ function computeIndicatorsAndSignal(candles: Candle[], symbol: string, stopLossP
 
   const lastIdx = candles.length - 1;
   const prevIdx = Math.max(0, lastIdx - 1);
+  const prev2Idx = Math.max(0, lastIdx - 2);
   const price = closes[lastIdx];
   const ema9 = ema9Arr[lastIdx];
+  const ema9Prev = ema9Arr[prevIdx];
   const ema20 = ema20Arr[lastIdx];
   const ema21 = ema21Arr[lastIdx];
+  const ema21Prev = ema21Arr[prevIdx];
   const ema50 = ema50Arr[lastIdx];
   const rsi = calcRSI(closes, 14);
   const atr = calcATR(candles, 14);
+  const macd = calcMACD(closes);
 
+  const curCandle = candles[lastIdx];
   const prevCandle = candles[prevIdx];
+  const prev2Candle = candles[prev2Idx];
+  const prevRange = Math.max(1e-9, prevCandle.high - prevCandle.low);
+  const prevBody = Math.abs(prevCandle.close - prevCandle.open);
+  const prevBodyRatio = prevBody / prevRange;
   const prevBullish = prevCandle.close > prevCandle.open;
   const prevBearish = prevCandle.close < prevCandle.open;
 
-  let signal: 'BUY' | 'SELL' | 'HOLD' = 'HOLD';
-  let confidence = 52;
-  let direction: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
-  let rationale = 'Waiting for clear EMA 9/20/50 + RSI confluence.';
+  const recentVolSlice = candles.slice(-20);
+  const avgVol =
+    recentVolSlice.reduce((sum, c) => sum + (c.volume || 1), 0) / Math.max(1, recentVolSlice.length);
+  const healthyVol = (prevCandle.volume || 1) >= avgVol * 0.8 || (curCandle.volume || 1) >= avgVol * 0.8;
+  const minAtrThreshold = cfg.pipSize * 0.45;
+  const hasVolatility = atr >= minAtrThreshold;
 
-  if (ema9 > ema21 && ema21 >= ema50 && rsi >= 48 && rsi <= 72) {
+  // EMA 9 entry zone check (price pulling back to / touching / rejecting EMA 9)
+  const ema9TouchZone = Math.max(atr * 1.15, cfg.pipSize * 6);
+  const bullAtEma9 =
+    (Math.abs(price - ema9) <= ema9TouchZone ||
+      (curCandle.low <= ema9 + ema9TouchZone * 0.5 && price >= ema9 - ema9TouchZone * 0.35) ||
+      (prevCandle.low <= ema9Prev + ema9TouchZone * 0.5 && curCandle.close >= ema9)) &&
+    price >= ema21;
+  const bearAtEma9 =
+    (Math.abs(price - ema9) <= ema9TouchZone ||
+      (curCandle.high >= ema9 - ema9TouchZone * 0.5 && price <= ema9 + ema9TouchZone * 0.35) ||
+      (prevCandle.high >= ema9Prev - ema9TouchZone * 0.5 && curCandle.close <= ema9)) &&
+    price <= ema21;
+
+  // Score bullish confluence (0 - 100)
+  let bullScore = 0;
+  const bullTrendAligned = ema9 > ema21 && ema21 > ema50;
+  const bullEmaRising = ema9 > ema9Prev && ema21 >= ema21Prev;
+  const bullPriceAbove = price >= ema9 - ema9TouchZone * 0.35 && prevCandle.close >= ema21;
+  const bullRsiSweet = rsi >= 47 && rsi <= 68;
+  const bullMacd = macd.hist > 0 && macd.hist >= macd.prevHist * 0.85;
+  const bullCandle =
+    bullAtEma9 || (prevBullish && prevBodyRatio >= 0.35) || curCandle.close > prevCandle.high || prevCandle.close > prev2Candle.high;
+
+  if (bullTrendAligned) bullScore += 25;
+  if (bullEmaRising) bullScore += 10;
+  if (bullPriceAbove) bullScore += 10;
+  if (bullAtEma9) bullScore += 15;
+  if (bullRsiSweet) bullScore += 15;
+  if (bullMacd) bullScore += 15;
+  if (bullCandle) bullScore += 5;
+  if (healthyVol && hasVolatility) bullScore += 5;
+
+  // Score bearish confluence (0 - 100)
+  let bearScore = 0;
+  const bearTrendAligned = ema9 < ema21 && ema21 < ema50;
+  const bearEmaFalling = ema9 < ema9Prev && ema21 <= ema21Prev;
+  const bearPriceBelow = price <= ema9 + ema9TouchZone * 0.35 && prevCandle.close <= ema21;
+  const bearRsiSweet = rsi <= 53 && rsi >= 32;
+  const bearMacd = macd.hist < 0 && macd.hist <= macd.prevHist * 0.85;
+  const bearCandle =
+    bearAtEma9 || (prevBearish && prevBodyRatio >= 0.35) || curCandle.close < prevCandle.low || prevCandle.close < prev2Candle.low;
+
+  if (bearTrendAligned) bearScore += 25;
+  if (bearEmaFalling) bearScore += 10;
+  if (bearPriceBelow) bearScore += 10;
+  if (bearAtEma9) bearScore += 15;
+  if (bearRsiSweet) bearScore += 15;
+  if (bearMacd) bearScore += 15;
+  if (bearCandle) bearScore += 5;
+  if (healthyVol && hasVolatility) bearScore += 5;
+
+  let signal: 'BUY' | 'SELL' | 'HOLD' = 'HOLD';
+  let confidence = Math.max(bullScore, bearScore);
+  let direction: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
+  let setupQuality: 'A+' | 'A' | 'WAIT' = 'WAIT';
+  let rationale = `Waiting for EMA 9 entry + EMA 50 SL setup (score ${confidence}% < ${minConfidence}%).`;
+
+  const bullValid =
+    bullTrendAligned &&
+    bullEmaRising &&
+    bullAtEma9 &&
+    bullRsiSweet &&
+    bullMacd &&
+    hasVolatility &&
+    bullScore >= minConfidence;
+  const bearValid =
+    bearTrendAligned &&
+    bearEmaFalling &&
+    bearAtEma9 &&
+    bearRsiSweet &&
+    bearMacd &&
+    hasVolatility &&
+    bearScore >= minConfidence;
+
+  if (bullValid && bullScore >= bearScore) {
     direction = 'BULLISH';
     signal = 'BUY';
-    confidence = prevBullish ? 86 : 76;
-    rationale = `Bullish momentum: EMA9 (${ema9.toFixed(cfg.decimals)}) > EMA21 (${ema21.toFixed(cfg.decimals)}) > EMA50 (${ema50.toFixed(cfg.decimals)}), RSI(14) at ${rsi}.`;
-  } else if (ema9 < ema21 && ema21 <= ema50 && rsi <= 52 && rsi >= 28) {
+    confidence = bullScore;
+    setupQuality = bullScore >= 90 ? 'A+' : 'A';
+    rationale = `A+ EMA 9 BUY (${bullScore}%): Price at EMA9 (${ema9.toFixed(cfg.decimals)}), EMA9>21>50 rising, MACD+, RSI=${rsi}. Auto SL placed below EMA50 (${ema50.toFixed(cfg.decimals)}).`;
+  } else if (bearValid && bearScore > bullScore) {
     direction = 'BEARISH';
     signal = 'SELL';
-    confidence = prevBearish ? 85 : 75;
-    rationale = `Bearish momentum: EMA9 (${ema9.toFixed(cfg.decimals)}) < EMA21 (${ema21.toFixed(cfg.decimals)}) < EMA50 (${ema50.toFixed(cfg.decimals)}), RSI(14) at ${rsi}.`;
-  } else if (prevBullish && ema9 > ema21) {
-    direction = 'BULLISH';
-    signal = 'BUY';
-    confidence = 71;
-    rationale = `Previous candle closed bullish with EMA9 above EMA21. RSI(14) = ${rsi}.`;
-  } else if (prevBearish && ema9 < ema21) {
-    direction = 'BEARISH';
-    signal = 'SELL';
-    confidence = 71;
-    rationale = `Previous candle closed bearish with EMA9 below EMA21. RSI(14) = ${rsi}.`;
+    confidence = bearScore;
+    setupQuality = bearScore >= 90 ? 'A+' : 'A';
+    rationale = `A+ EMA 9 SELL (${bearScore}%): Price at EMA9 (${ema9.toFixed(cfg.decimals)}), EMA9<21<50 falling, MACD-, RSI=${rsi}. Auto SL placed above EMA50 (${ema50.toFixed(cfg.decimals)}).`;
   } else {
-    direction = ema9 >= ema21 ? 'BULLISH' : 'BEARISH';
+    direction = ema9 > ema21 && ema21 > ema50 ? 'BULLISH' : ema9 < ema21 && ema21 < ema50 ? 'BEARISH' : 'NEUTRAL';
     signal = 'HOLD';
-    confidence = 48;
-    rationale = `Consolidation phase. EMA9/21/50 awaiting crossover confirmation. RSI(14) = ${rsi}.`;
+    setupQuality = 'WAIT';
+    const reasons: string[] = [];
+    if (!bullTrendAligned && !bearTrendAligned) reasons.push('EMA 9/21/50 not aligned');
+    else if ((bullTrendAligned && !bullAtEma9) || (bearTrendAligned && !bearAtEma9)) reasons.push('waiting for price pullback to EMA 9');
+    if (rsi > 68) reasons.push(`RSI overbought (${rsi})`);
+    else if (rsi < 32) reasons.push(`RSI oversold (${rsi})`);
+    if (!hasVolatility) reasons.push('low ATR chop');
+    if (reasons.length === 0) reasons.push(`confluence ${confidence}% < ${minConfidence}%`);
+    rationale = `HOLD — Filtering (${reasons.join(', ')}). Waiting for clean EMA 9 entry.`;
   }
 
-  const slDist = Math.max(stopLossPips * cfg.pipSize, atr * 1.2);
-  const tpDist = Math.max(takeProfitPips * cfg.pipSize, atr * 2.2);
   const entry = Number(price.toFixed(cfg.decimals));
-  const sl =
-    signal === 'BUY'
-      ? Number((entry - slDist).toFixed(cfg.decimals))
-      : signal === 'SELL'
-        ? Number((entry + slDist).toFixed(cfg.decimals))
-        : Number((entry - slDist).toFixed(cfg.decimals));
-  const tp =
-    signal === 'BUY'
-      ? Number((entry + tpDist).toFixed(cfg.decimals))
-      : signal === 'SELL'
-        ? Number((entry - tpDist).toFixed(cfg.decimals))
-        : Number((entry + tpDist).toFixed(cfg.decimals));
+  const slTpSide: 'BUY' | 'SELL' = signal === 'SELL' ? 'SELL' : direction === 'BEARISH' ? 'SELL' : 'BUY';
+  const { sl, tp } = computeAutoSlTp(entry, slTpSide, ema50, atr, symbol, autoSlTp, stopLossPips, takeProfitPips);
 
   return {
     symbol,
@@ -310,6 +539,8 @@ function computeIndicatorsAndSignal(candles: Candle[], symbol: string, stopLossP
     ema50Series: ema50Arr,
     rsi,
     atr: Number(atr.toFixed(cfg.decimals)),
+    macdHist: Number(macd.hist.toFixed(cfg.decimals + 2)),
+    setupQuality,
     direction,
     signal,
     confidence,
@@ -347,14 +578,49 @@ async function startServer() {
     currentSpread: 1.2,
     marketDirection: 'BULLISH (M1 Scalp Active)',
     autoTrading: false,
+    autoLot: true,
+    autoSlTp: true,
+    autoManageAccount: true,
+    riskPercent: 1.0,
     lotSize: 0.10,
-    maxPositions: 10,
+    positionsPerTrade: 10,
+    maxPositions: 20,
+    autoScanAllPairs: true,
+    minConfidence: 80,
+    htfFilter: true,
+    useBreakEven: true,
+    useTrailingStop: true,
     maxDailyLoss: 3.0,
-    stopLossPips: 15,
-    takeProfitPips: 30,
+    stopLossPips: 18,
+    takeProfitPips: 28,
     activeSymbol: 'XAUUSD',
     lastProcessedCandleTime: 0,
   };
+
+  function computeAutoLot(symbol: string, confidence = 75, atr = 0, slDistOverride = 0): number {
+    const cfg = SYMBOL_CONFIG[symbol] || SYMBOL_CONFIG.XAUUSD;
+    const eq = Math.max(100, tradingState.equity || tradingState.balance);
+    const riskFactor = Math.max(0.2, Math.min(5.0, tradingState.riskPercent || 1.0));
+    const batchCount = Math.max(1, tradingState.positionsPerTrade || 1);
+    const confMult = confidence >= 85 ? 1.25 : confidence >= 75 ? 1.1 : confidence >= 65 ? 1.0 : 0.75;
+    const equityRatio = tradingState.balance > 0 ? eq / tradingState.balance : 1;
+    const eqMult = equityRatio >= 1 ? Math.min(1.2, equityRatio) : Math.max(0.6, equityRatio);
+
+    if (tradingState.autoManageAccount && slDistOverride > 0 && cfg.contractValuePerLot > 0) {
+      // Risk-managed autonomous sizing: total batch SL risk stays bounded to riskPercent% of equity
+      const totalRiskUsd = eq * (riskFactor / 100) * confMult * eqMult;
+      const lossPerLot = slDistOverride * cfg.contractValuePerLot;
+      const perPosLot = lossPerLot > 0 ? totalRiskUsd / batchCount / lossPerLot : 0.05;
+      return Number(Math.min(5.0, Math.max(0.01, perPosLot)).toFixed(2));
+    }
+
+    const baseLot = (eq * (riskFactor / 100)) / 1000;
+    const atrPips = cfg.pipSize > 0 ? atr / cfg.pipSize : 10;
+    const volMult = atrPips > 40 ? 0.75 : atrPips > 20 ? 0.9 : 1.05;
+    const batchDivisor = Math.max(1, Math.sqrt(batchCount / 4));
+    const rawLot = (baseLot * confMult * volMult * eqMult) / batchDivisor;
+    return Number(Math.min(5.0, Math.max(0.01, rawLot)).toFixed(2));
+  }
 
   let openPositions: Position[] = [];
 
@@ -431,11 +697,40 @@ async function startServer() {
       const symbolsToUpdate = new Set<string>([tradingState.activeSymbol, ...openPositions.map((p) => p.symbol)]);
       await Promise.all([...symbolsToUpdate].map((s) => fetchMarketCandles(s, '1m')));
 
-      // Update floating P&L and check SL/TP
+      // Update floating P&L, apply Break-Even & Trailing Stop, and check SL/TP
       const remaining: Position[] = [];
       for (const pos of openPositions) {
+        const cfg = SYMBOL_CONFIG[pos.symbol] || SYMBOL_CONFIG.XAUUSD;
         const curPrice = livePriceMap[pos.symbol] ?? pos.currentPrice;
-        pos.currentPrice = Number(curPrice.toFixed((SYMBOL_CONFIG[pos.symbol] || SYMBOL_CONFIG.XAUUSD).decimals));
+        pos.currentPrice = Number(curPrice.toFixed(cfg.decimals));
+
+        const tpDist = Math.abs(pos.tp - pos.openPrice);
+        const gain = pos.type === 'BUY' ? pos.currentPrice - pos.openPrice : pos.openPrice - pos.currentPrice;
+
+        // Break-Even Protection: lock in +0.5 pip profit once trade reaches 35% of TP
+        if (tradingState.useBreakEven && tpDist > 0 && gain >= tpDist * 0.35) {
+          const beLock = cfg.pipSize * 0.5;
+          if (pos.type === 'BUY') {
+            const beSL = Number((pos.openPrice + beLock).toFixed(cfg.decimals));
+            if (pos.sl < beSL) pos.sl = beSL;
+          } else {
+            const beSL = Number((pos.openPrice - beLock).toFixed(cfg.decimals));
+            if (pos.sl > beSL) pos.sl = beSL;
+          }
+        }
+
+        // Trailing Stop: lock in growing profits once trade reaches 55% of TP
+        if (tradingState.useTrailingStop && tpDist > 0 && gain >= tpDist * 0.55) {
+          const trailOffset = Math.max(cfg.pipSize * 4, tpDist * 0.35);
+          if (pos.type === 'BUY') {
+            const trailSL = Number((pos.currentPrice - trailOffset).toFixed(cfg.decimals));
+            if (trailSL > pos.sl) pos.sl = trailSL;
+          } else {
+            const trailSL = Number((pos.currentPrice + trailOffset).toFixed(cfg.decimals));
+            if (trailSL < pos.sl) pos.sl = trailSL;
+          }
+        }
+
         pos.profit = calcPositionProfit(pos, pos.currentPrice);
 
         const hitSL = pos.type === 'BUY' ? pos.currentPrice <= pos.sl : pos.currentPrice >= pos.sl;
@@ -448,55 +743,156 @@ async function startServer() {
       }
       openPositions = remaining;
 
-      // M1 Auto-Scalping EA cycle when autoTrading is ON
+      // Dynamically adjust lot size when Auto Lot is enabled (aligned to EMA 50 SL distance)
+      if (tradingState.autoLot) {
+        const { candles: activeCandles } = await fetchMarketCandles(tradingState.activeSymbol, '1m');
+        if (activeCandles.length >= 2) {
+          const liveSig = computeIndicatorsAndSignal(
+            activeCandles,
+            tradingState.activeSymbol,
+            tradingState.stopLossPips,
+            tradingState.takeProfitPips,
+            tradingState.minConfidence,
+            tradingState.autoSlTp
+          );
+          const estSlDist = Math.abs(liveSig.entry - liveSig.sl);
+          tradingState.lotSize = computeAutoLot(tradingState.activeSymbol, liveSig.confidence, liveSig.atr, estSlDist);
+        } else {
+          tradingState.lotSize = computeAutoLot(tradingState.activeSymbol, 75, 0, 0);
+        }
+      }
+
+      // Autonomous Account Drawdown Guard
+      const dailyLossPct =
+        tradingState.dailyProfit < 0 && tradingState.balance > 0
+          ? (Math.abs(tradingState.dailyProfit) / tradingState.balance) * 100
+          : 0;
+      const dailyGuardTriggered = tradingState.autoManageAccount && dailyLossPct >= tradingState.maxDailyLoss;
+
+      // Selective High-Win-Rate EMA 9 Entry + EMA 50 SL Auto-Trading EA
       if (tradingState.autoTrading) {
-        const { candles } = await fetchMarketCandles(tradingState.activeSymbol, '1m');
-        if (candles.length >= 2) {
-          const currentCandleTime = candles[candles.length - 1].time;
-          if (tradingState.lastProcessedCandleTime !== currentCandleTime) {
-            // Close previous EA positions opened on earlier M1 candles
-            const nextRemaining: Position[] = [];
-            for (const pos of openPositions) {
-              if (pos.magicNumber === 888101 && pos.candleTimestamp && pos.candleTimestamp !== currentCandleTime) {
-                closePositionInternal(pos, livePriceMap[pos.symbol] ?? pos.currentPrice);
-              } else {
-                nextRemaining.push(pos);
+        if (dailyGuardTriggered) {
+          tradingState.marketDirection = `AUTO ACCOUNT GUARD: Daily loss ${dailyLossPct.toFixed(1)}% >= ${tradingState.maxDailyLoss}%`;
+        } else {
+          const symbolsToScan = tradingState.autoScanAllPairs ? [...SUPPORTED_SYMBOLS] : [tradingState.activeSymbol];
+          const minConf = tradingState.minConfidence || 80;
+
+          const candidates = await Promise.all(
+            symbolsToScan.map(async (sym) => {
+              const { candles } = await fetchMarketCandles(sym, '1m');
+              if (candles.length < 30) return null;
+              const sig = computeIndicatorsAndSignal(
+                candles,
+                sym,
+                tradingState.stopLossPips,
+                tradingState.takeProfitPips,
+                minConf,
+                tradingState.autoSlTp
+              );
+              if (sig.signal === 'HOLD' || sig.confidence < minConf) return null;
+
+              // Higher-Timeframe (5m) trend confirmation filter
+              if (tradingState.htfFilter) {
+                const { candles: htfCandles } = await fetchMarketCandles(sym, '5m');
+                if (htfCandles.length >= 25) {
+                  const htfCloses = htfCandles.map((c) => c.close);
+                  const htfEma9 = calcEMAArray(htfCloses, 9)[htfCloses.length - 1];
+                  const htfEma21 = calcEMAArray(htfCloses, 21)[htfCloses.length - 1];
+                  const htfRsi = calcRSI(htfCloses, 14);
+                  const htfBullOk = htfEma9 >= htfEma21 && htfRsi >= 46 && htfRsi <= 72;
+                  const htfBearOk = htfEma9 <= htfEma21 && htfRsi <= 54 && htfRsi >= 28;
+                  if (sig.signal === 'BUY' && !htfBullOk) return null;
+                  if (sig.signal === 'SELL' && !htfBearOk) return null;
+                }
+              }
+
+              return { sym, sig, candleTime: candles[candles.length - 1].time };
+            })
+          );
+
+          const validSetups = candidates
+            .filter((c): c is NonNullable<typeof c> => Boolean(c))
+            .sort((a, b) => b.sig.confidence - a.sig.confidence);
+
+          if (validSetups.length === 0) {
+            tradingState.marketDirection = `WAITING FOR EMA 9 A+ SIGNAL (>=${minConf}%)`;
+          } else {
+            const freshSetup =
+              validSetups.find((c) => !openPositions.some((p) => p.symbol === c.sym && p.type === c.sig.signal)) || null;
+
+            // If an opposite A+ reversal (>= 85%) appears on a symbol we currently hold, close old opposing EA trades cleanly
+            for (const setup of validSetups) {
+              if (setup.sig.confidence >= 85) {
+                const opposing = openPositions.filter(
+                  (p) => p.magicNumber === 888101 && p.symbol === setup.sym && p.type !== setup.sig.signal
+                );
+                if (opposing.length > 0) {
+                  for (const op of opposing) {
+                    closePositionInternal(op, livePriceMap[op.symbol] ?? op.currentPrice);
+                  }
+                  openPositions = openPositions.filter(
+                    (p) => !(p.magicNumber === 888101 && p.symbol === setup.sym && p.type !== setup.sig.signal)
+                  );
+                }
               }
             }
-            openPositions = nextRemaining;
-            tradingState.lastProcessedCandleTime = currentCandleTime;
 
-            const prevCandle = candles[candles.length - 2];
-            const isBullish = prevCandle.close > prevCandle.open;
-            const isBearish = prevCandle.close < prevCandle.open;
-            const sig = computeIndicatorsAndSignal(candles, tradingState.activeSymbol, tradingState.stopLossPips, tradingState.takeProfitPips);
-            tradingState.marketDirection = `${sig.direction} (M1 Scalp Active)`;
+            if (freshSetup) {
+              const { sym: targetSymbol, sig, candleTime: currentCandleTime } = freshSetup;
+              tradingState.marketDirection = `${sig.setupQuality} EMA9 ${sig.signal} (${targetSymbol} ${sig.confidence}%)`;
 
-            if ((isBullish || isBearish) && openPositions.length < tradingState.maxPositions) {
-              const type: 'BUY' | 'SELL' = isBullish ? 'BUY' : 'SELL';
-              const cfg = SYMBOL_CONFIG[tradingState.activeSymbol] || SYMBOL_CONFIG.XAUUSD;
-              const entry = livePriceMap[tradingState.activeSymbol];
-              const slDist = tradingState.stopLossPips * cfg.pipSize;
-              const tpDist = tradingState.takeProfitPips * cfg.pipSize;
-              const sl = type === 'BUY' ? Number((entry - slDist).toFixed(cfg.decimals)) : Number((entry + slDist).toFixed(cfg.decimals));
-              const tp = type === 'BUY' ? Number((entry + tpDist).toFixed(cfg.decimals)) : Number((entry - tpDist).toFixed(cfg.decimals));
+              const alreadyEnteredThisCandle = openPositions.some(
+                (p) => p.magicNumber === 888101 && p.symbol === targetSymbol && p.candleTimestamp === currentCandleTime
+              );
+              const availableSlots = Math.max(0, tradingState.maxPositions - openPositions.length);
+              const batchCount = Math.min(tradingState.positionsPerTrade || 1, availableSlots);
 
-              const newPos: Position = {
-                id: 'ea_' + Date.now(),
-                symbol: tradingState.activeSymbol,
-                type,
-                lots: tradingState.lotSize,
-                openPrice: entry,
-                currentPrice: entry,
-                sl,
-                tp,
-                profit: 0,
-                magicNumber: 888101,
-                candleTimestamp: currentCandleTime,
-                time: new Date().toLocaleTimeString(),
-              };
-              openPositions.unshift(newPos);
-              tradingState.totalTrades += 1;
+              if (!alreadyEnteredThisCandle && batchCount > 0 && tradingState.lastProcessedCandleTime !== currentCandleTime) {
+                tradingState.lastProcessedCandleTime = currentCandleTime;
+                const cfg = SYMBOL_CONFIG[targetSymbol] || SYMBOL_CONFIG.XAUUSD;
+                const entry = Number((livePriceMap[targetSymbol] ?? sig.price).toFixed(cfg.decimals));
+                const { sl, tp, slDist } = computeAutoSlTp(
+                  entry,
+                  sig.signal as 'BUY' | 'SELL',
+                  sig.ema50,
+                  sig.atr,
+                  targetSymbol,
+                  tradingState.autoSlTp,
+                  tradingState.stopLossPips,
+                  tradingState.takeProfitPips
+                );
+
+                const dynamicLots = tradingState.autoLot
+                  ? computeAutoLot(targetSymbol, sig.confidence, sig.atr, slDist)
+                  : tradingState.lotSize;
+                if (tradingState.autoLot) {
+                  tradingState.lotSize = dynamicLots;
+                }
+
+                const nowStr = new Date().toLocaleTimeString();
+                const batchPositions: Position[] = [];
+                for (let i = 0; i < batchCount; i++) {
+                  batchPositions.push({
+                    id: `ea_${currentCandleTime}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+                    symbol: targetSymbol,
+                    type: sig.signal as 'BUY' | 'SELL',
+                    lots: dynamicLots,
+                    openPrice: entry,
+                    currentPrice: entry,
+                    sl,
+                    tp,
+                    profit: 0,
+                    magicNumber: 888101,
+                    candleTimestamp: currentCandleTime,
+                    time: nowStr,
+                  });
+                }
+                openPositions = [...batchPositions, ...openPositions];
+                tradingState.totalTrades += batchCount;
+                tradingState.activeSymbol = targetSymbol;
+              }
+            } else {
+              tradingState.marketDirection = `MANAGING OPEN EMA 9 POSITIONS (${validSetups[0].sym} ${validSetups[0].sig.confidence}%)`;
             }
           }
         }
@@ -514,7 +910,14 @@ async function startServer() {
     const symbol = String(req.query.symbol || 'XAUUSD').toUpperCase();
     const timeframe = String(req.query.timeframe || '1m');
     const { candles, price, source } = await fetchMarketCandles(symbol, timeframe);
-    const analysis = computeIndicatorsAndSignal(candles, symbol, tradingState.stopLossPips, tradingState.takeProfitPips);
+    const analysis = computeIndicatorsAndSignal(
+      candles,
+      symbol,
+      tradingState.stopLossPips,
+      tradingState.takeProfitPips,
+      tradingState.minConfidence,
+      tradingState.autoSlTp
+    );
     res.json({
       success: true,
       symbol,
@@ -531,7 +934,14 @@ async function startServer() {
     const results = await Promise.all(
       SUPPORTED_SYMBOLS.map(async (sym) => {
         const { candles } = await fetchMarketCandles(sym, timeframe);
-        const info = computeIndicatorsAndSignal(candles, sym, tradingState.stopLossPips, tradingState.takeProfitPips);
+        const info = computeIndicatorsAndSignal(
+          candles,
+          sym,
+          tradingState.stopLossPips,
+          tradingState.takeProfitPips,
+          tradingState.minConfidence,
+          tradingState.autoSlTp
+        );
         const first = candles[0]?.open || info.price;
         const changePct = first > 0 ? Number((((info.price - first) / first) * 100).toFixed(2)) : 0;
         return {
@@ -544,6 +954,8 @@ async function startServer() {
           ema50: info.ema50,
           rsi: info.rsi,
           atr: info.atr,
+          macdHist: info.macdHist,
+          setupQuality: info.setupQuality,
           direction: info.direction,
           signal: info.signal,
           confidence: info.confidence,
@@ -577,6 +989,9 @@ async function startServer() {
       tradingState.activeSymbol = activeSymbol;
     }
     tradingState.autoTrading = !tradingState.autoTrading;
+    if (tradingState.autoTrading) {
+      tradingState.lastProcessedCandleTime = 0;
+    }
     res.json({ success: true, autoTrading: tradingState.autoTrading, state: tradingState });
   });
 
@@ -622,50 +1037,140 @@ async function startServer() {
   });
 
   app.post('/api/update-settings', (req, res) => {
-    const { lotSize, maxPositions, maxDailyLoss, stopLossPips, takeProfitPips, activeSymbol } = req.body;
-    if (lotSize !== undefined) tradingState.lotSize = Math.min(5.0, Math.max(0.01, Number(lotSize)));
-    if (maxPositions !== undefined) tradingState.maxPositions = Math.min(10, Math.max(1, Number(maxPositions)));
-    if (maxDailyLoss !== undefined) tradingState.maxDailyLoss = Number(maxDailyLoss);
-    if (stopLossPips !== undefined) tradingState.stopLossPips = Number(stopLossPips);
-    if (takeProfitPips !== undefined) tradingState.takeProfitPips = Number(takeProfitPips);
+    const {
+      autoLot,
+      autoSlTp,
+      autoManageAccount,
+      riskPercent,
+      lotSize,
+      positionsPerTrade,
+      maxPositions,
+      autoScanAllPairs,
+      minConfidence,
+      htfFilter,
+      useBreakEven,
+      useTrailingStop,
+      maxDailyLoss,
+      stopLossPips,
+      takeProfitPips,
+      activeSymbol,
+    } = req.body || {};
+
+    if (autoLot !== undefined) tradingState.autoLot = Boolean(autoLot);
+    if (autoSlTp !== undefined) tradingState.autoSlTp = Boolean(autoSlTp);
+    if (autoManageAccount !== undefined) tradingState.autoManageAccount = Boolean(autoManageAccount);
+    if (riskPercent !== undefined) tradingState.riskPercent = Math.min(5.0, Math.max(0.2, Number(riskPercent) || 1.0));
+    if (lotSize !== undefined && !Number.isNaN(Number(lotSize))) {
+      tradingState.lotSize = Number(Math.min(5.0, Math.max(0.01, Number(lotSize))).toFixed(2));
+    }
+    if (positionsPerTrade !== undefined && !Number.isNaN(Number(positionsPerTrade))) {
+      const nextCount = Math.min(50, Math.max(1, Math.round(Number(positionsPerTrade))));
+      tradingState.positionsPerTrade = nextCount;
+      if (nextCount > tradingState.maxPositions) {
+        tradingState.maxPositions = nextCount;
+      }
+    }
+    if (maxPositions !== undefined && !Number.isNaN(Number(maxPositions))) {
+      tradingState.maxPositions = Math.min(50, Math.max(1, Math.round(Number(maxPositions))));
+      if (tradingState.positionsPerTrade > tradingState.maxPositions) {
+        tradingState.positionsPerTrade = tradingState.maxPositions;
+      }
+    }
+    if (autoScanAllPairs !== undefined) tradingState.autoScanAllPairs = Boolean(autoScanAllPairs);
+    if (minConfidence !== undefined && !Number.isNaN(Number(minConfidence))) {
+      tradingState.minConfidence = Math.min(95, Math.max(70, Math.round(Number(minConfidence))));
+    }
+    if (htfFilter !== undefined) tradingState.htfFilter = Boolean(htfFilter);
+    if (useBreakEven !== undefined) tradingState.useBreakEven = Boolean(useBreakEven);
+    if (useTrailingStop !== undefined) tradingState.useTrailingStop = Boolean(useTrailingStop);
+    if (maxDailyLoss !== undefined && !Number.isNaN(Number(maxDailyLoss))) tradingState.maxDailyLoss = Number(maxDailyLoss);
+    if (stopLossPips !== undefined && !Number.isNaN(Number(stopLossPips))) tradingState.stopLossPips = Number(stopLossPips);
+    if (takeProfitPips !== undefined && !Number.isNaN(Number(takeProfitPips))) tradingState.takeProfitPips = Number(takeProfitPips);
     if (activeSymbol && SYMBOL_CONFIG[activeSymbol]) tradingState.activeSymbol = activeSymbol;
+
+    if (tradingState.autoLot && lotSize === undefined) {
+      tradingState.lotSize = computeAutoLot(tradingState.activeSymbol, 75, 0, 0);
+    }
+
     res.json({ success: true, state: tradingState });
   });
 
   app.post('/api/execute-trade', async (req, res) => {
     const symbol = String(req.body?.symbol || tradingState.activeSymbol).toUpperCase();
     const type: 'BUY' | 'SELL' = req.body?.type === 'SELL' ? 'SELL' : 'BUY';
-    const lots = Number(req.body?.lots || tradingState.lotSize);
+    const requestedCount = Math.min(50, Math.max(1, Math.round(Number(req.body?.count ?? tradingState.positionsPerTrade ?? 1))));
 
-    if (openPositions.length >= tradingState.maxPositions) {
+    const availableSlots = Math.max(0, tradingState.maxPositions - openPositions.length);
+    if (availableSlots <= 0) {
       return res.status(400).json({ success: false, message: `Maximum ${tradingState.maxPositions} open positions reached.` });
     }
 
-    const { price } = await fetchMarketCandles(symbol, '1m');
-    const cfg = SYMBOL_CONFIG[symbol] || SYMBOL_CONFIG.XAUUSD;
-    const slDist = tradingState.stopLossPips * cfg.pipSize;
-    const tpDist = tradingState.takeProfitPips * cfg.pipSize;
-    const entry = Number(price.toFixed(cfg.decimals));
-    const sl = type === 'BUY' ? Number((entry - slDist).toFixed(cfg.decimals)) : Number((entry + slDist).toFixed(cfg.decimals));
-    const tp = type === 'BUY' ? Number((entry + tpDist).toFixed(cfg.decimals)) : Number((entry - tpDist).toFixed(cfg.decimals));
+    const openCount = Math.min(requestedCount, availableSlots);
+    const { candles, price } = await fetchMarketCandles(symbol, '1m');
+    const sig =
+      candles.length >= 2
+        ? computeIndicatorsAndSignal(
+            candles,
+            symbol,
+            tradingState.stopLossPips,
+            tradingState.takeProfitPips,
+            tradingState.minConfidence,
+            tradingState.autoSlTp
+          )
+        : null;
 
-    const newPos: Position = {
-      id: 'pos_' + Date.now(),
-      symbol,
+    const cfg = SYMBOL_CONFIG[symbol] || SYMBOL_CONFIG.XAUUSD;
+    const entry = Number(price.toFixed(cfg.decimals));
+    const ema50 = sig?.ema50 ?? entry;
+    const atr = sig?.atr ?? cfg.pipSize * 10;
+    const { sl, tp, slDist } = computeAutoSlTp(
+      entry,
       type,
-      lots,
-      openPrice: entry,
-      currentPrice: entry,
-      sl,
-      tp,
-      profit: 0.0,
-      magicNumber: 888101,
-      time: new Date().toLocaleTimeString(),
-    };
-    openPositions.unshift(newPos);
-    tradingState.totalTrades += 1;
+      ema50,
+      atr,
+      symbol,
+      tradingState.autoSlTp,
+      tradingState.stopLossPips,
+      tradingState.takeProfitPips
+    );
+
+    const lots = tradingState.autoLot
+      ? computeAutoLot(symbol, sig?.confidence ?? 75, atr, slDist)
+      : Number(Math.min(5.0, Math.max(0.01, Number(req.body?.lots || tradingState.lotSize))).toFixed(2));
+    if (tradingState.autoLot) {
+      tradingState.lotSize = lots;
+    }
+
+    const nowTs = Date.now();
+    const timeStr = new Date().toLocaleTimeString();
+    const createdPositions: Position[] = [];
+    for (let i = 0; i < openCount; i++) {
+      createdPositions.push({
+        id: `pos_${nowTs}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+        symbol,
+        type,
+        lots,
+        openPrice: entry,
+        currentPrice: entry,
+        sl,
+        tp,
+        profit: 0.0,
+        magicNumber: 888101,
+        time: timeStr,
+      });
+    }
+
+    openPositions = [...createdPositions, ...openPositions];
+    tradingState.totalTrades += openCount;
     tradingState.activeSymbol = symbol;
-    res.json({ success: true, position: newPos, openPositions, state: tradingState });
+    res.json({
+      success: true,
+      count: createdPositions.length,
+      positions: createdPositions,
+      position: createdPositions[0],
+      openPositions,
+      state: tradingState,
+    });
   });
 
   app.get('/api/history', (req, res) => {
@@ -744,307 +1249,83 @@ async function startServer() {
     }
   });
 
-  app.get('/api/code/mq5', (req, res) => {
-    const mq5Code = `//+------------------------------------------------------------------+
-//|                                             AnwarAIScalper.mq5   |
-//|                                  Copyright 2026, ANWAR AI PRO    |
-//|                                       https://www.mql5.com       |
-//+------------------------------------------------------------------+
-#property copyright "ANWAR AI TRADING PRO"
-#property link      "https://anwar-ai-trading.pro"
-#property version   "3.50"
-#property strict
+  const readWorkspaceFile = (relPath: string): string => {
+    const fullPath = path.join(process.cwd(), relPath);
+    return fs.existsSync(fullPath) ? fs.readFileSync(fullPath, 'utf8') : '';
+  };
 
-#include <Trade\\Trade.mqh>
-CTrade trade;
+  const getMq5Code = () => readWorkspaceFile('mt5/AnwarAIScalper.mq5');
+  const getFlutterCode = () => readWorkspaceFile('flutter_app/lib/main.dart');
+  const getWorkflowCode = () => readWorkspaceFile('.github/workflows/build-apk.yml');
 
-input group "--- AI Scalping Parameters ---"
-input double   InpLotSize         = 0.10;      // Lot Size (0.01 - 5.00)
-input int      InpMaxPositions    = 10;        // Max Positions per Candle
-input int      InpStopLoss        = 15;        // Stop Loss (Pips)
-input int      InpTakeProfit      = 30;        // Take Profit (Pips)
-input ulong    InpMagicNumber     = 888101;    // EA Magic Number
-input int      InpMaxSpread       = 25;        // Max Spread Filter (Points)
-input bool     InpUseBreakEven    = true;      // Enable Break-Even
-input int      InpTrailingPips    = 10;        // Trailing Stop (Pips)
+  const collectGithubProjectFiles = () => {
+    const rootDir = process.cwd();
+    const diskPaths = [
+      'package.json',
+      'server.ts',
+      'index.html',
+      'metadata.json',
+      'tsconfig.json',
+      'vite.config.ts',
+      '.gitignore',
+      '.env.example',
+      'README.md',
+      'src/App.tsx',
+      'src/main.tsx',
+      'src/index.css',
+      'src/components/TradingChart.tsx',
+      'mt5/AnwarAIScalper.mq5',
+      'flutter_app/lib/main.dart',
+      'flutter_app/pubspec.yaml',
+      '.github/workflows/build-apk.yml',
+    ];
 
-datetime lastCandleTime = 0;
-
-int OnInit()
-{
-   trade.SetExpertMagicNumber(InpMagicNumber);
-   Print("ANWAR AI TRADING PRO EA Initialized successfully.");
-   return(INIT_SUCCEEDED);
-}
-
-void OnDeinit(const int reason)
-{
-   Print("ANWAR AI TRADING PRO EA Stopped.");
-}
-
-void OnTick()
-{
-   ManageOpenPositions();
-
-   long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
-   if(spread > InpMaxSpread) return;
-
-   datetime currentCandleTime = iTime(_Symbol, PERIOD_M1, 0);
-   if(currentCandleTime == lastCandleTime) return;
-
-   // New M1 Candle detected -> close previous cycle EA positions first
-   CloseAllMyPositions();
-   lastCandleTime = currentCandleTime;
-
-   double open1  = iOpen(_Symbol, PERIOD_M1, 1);
-   double close1 = iClose(_Symbol, PERIOD_M1, 1);
-   bool isBullish = (close1 > open1);
-   bool isBearish = (close1 < open1);
-
-   int currentPositions = CountMyPositions();
-   if(currentPositions > 0) return; // Prevent duplicate cycle entries
-
-   double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
-   double pip = (_Digits == 3 || _Digits == 5) ? point * 10 : point;
-
-   if(isBullish)
-   {
-      double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-      double sl = ask - InpStopLoss * pip;
-      double tp = ask + InpTakeProfit * pip;
-      for(int i = 0; i < InpMaxPositions; i++)
-         trade.Buy(InpLotSize, _Symbol, ask, sl, tp, "ANWAR AI M1 BUY #" + IntegerToString((long)currentCandleTime));
-   }
-   else if(isBearish)
-   {
-      double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-      double sl = bid + InpStopLoss * pip;
-      double tp = bid - InpTakeProfit * pip;
-      for(int i = 0; i < InpMaxPositions; i++)
-         trade.Sell(InpLotSize, _Symbol, bid, sl, tp, "ANWAR AI M1 SELL #" + IntegerToString((long)currentCandleTime));
-   }
-}
-
-void ManageOpenPositions()
-{
-   double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
-   double pip = (_Digits == 3 || _Digits == 5) ? point * 10 : point;
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(PositionGetString(POSITION_SYMBOL) == _Symbol && PositionGetInteger(POSITION_MAGIC) == InpMagicNumber)
-      {
-         double openP = PositionGetDouble(POSITION_PRICE_OPEN);
-         double curSL = PositionGetDouble(POSITION_SL);
-         double curTP = PositionGetDouble(POSITION_TP);
-         long type = PositionGetInteger(POSITION_TYPE);
-         if(type == POSITION_TYPE_BUY)
-         {
-            double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-            if(InpUseBreakEven && bid - openP >= InpTrailingPips * pip && curSL < openP)
-               trade.PositionModify(ticket, openP + pip, curTP);
-         }
-         else if(type == POSITION_TYPE_SELL)
-         {
-            double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-            if(InpUseBreakEven && openP - ask >= InpTrailingPips * pip && (curSL > openP || curSL == 0))
-               trade.PositionModify(ticket, openP - pip, curTP);
-         }
+    const files: Array<{ path: string; content: string }> = [];
+    for (const rel of diskPaths) {
+      const fullPath = path.join(rootDir, rel);
+      if (fs.existsSync(fullPath)) {
+        files.push({ path: rel, content: fs.readFileSync(fullPath, 'utf8') });
       }
-   }
-}
+    }
 
-void CloseAllMyPositions()
-{
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(PositionGetString(POSITION_SYMBOL) == _Symbol && PositionGetInteger(POSITION_MAGIC) == InpMagicNumber)
-         trade.PositionClose(ticket);
-   }
-}
+    return files;
+  };
 
-int CountMyPositions()
-{
-   int count = 0;
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      if(PositionGetSymbol(i) == _Symbol && PositionGetInteger(POSITION_MAGIC) == InpMagicNumber)
-         count++;
-   }
-   return count;
-}
-`;
+  app.get('/api/code/mq5', (req, res) => {
     res.setHeader('Content-Type', 'text/plain');
-    res.send(mq5Code);
+    res.send(getMq5Code());
   });
 
   app.get('/api/code/flutter', (req, res) => {
-    const flutterCode = `// ANWAR AI TRADING PRO - Flutter Mobile Application main.dart
-import 'package:flutter/material.dart';
-
-void main() {
-  runApp(const AnwarAITradingApp());
-}
-
-class AnwarAITradingApp extends StatelessWidget {
-  const AnwarAITradingApp({Key? key}) : super(key: key);
-
-  @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'ANWAR AI TRADING PRO',
-      theme: ThemeData(
-        brightness: Brightness.dark,
-        scaffoldBackgroundColor: const Color(0xFF0A0B0E),
-        primaryColor: const Color(0xFFD4AF37),
-        colorScheme: ColorScheme.dark(
-          primary: const Color(0xFFD4AF37),
-          secondary: const Color(0xFFF3E5AB),
-          surface: const Color(0xFF131722),
-        ),
-      ),
-      home: const DashboardScreen(),
-    );
-  }
-}
-
-class DashboardScreen extends StatefulWidget {
-  const DashboardScreen({Key? key}) : super(key: key);
-
-  @override
-  State<DashboardScreen> createState() => _DashboardScreenState();
-}
-
-class _DashboardScreenState extends State<DashboardScreen> {
-  bool autoTrading = true;
-  double balance = 10450.75;
-  double equity = 10620.40;
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('ANWAR AI TRADING PRO', style: TextStyle(color: Color(0xFFD4AF37), fontWeight: FontWeight.bold)),
-        backgroundColor: const Color(0xFF131722),
-        actions: [
-          IconButton(
-            icon: Icon(Icons.power_settings_new, color: autoTrading ? Colors.green : Colors.red),
-            onPressed: () {
-              setState(() {
-                autoTrading = !autoTrading;
-              });
-            },
-          )
-        ],
-      ),
-      body: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Container(
-              padding: const EdgeInsets.all(20),
-              decoration: BoxDecoration(
-                gradient: const LinearGradient(colors: [Color(0xFF1E222D), Color(0xFF131722)]),
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: const Color(0xFFD4AF37).withOpacity(0.3)),
-              ),
-              child: Column(
-                children: [
-                  const Text('MT5 DEMO ACCOUNT (EXNESS)', style: TextStyle(color: Colors.grey, fontSize: 12)),
-                  const SizedBox(height: 8),
-                  Text('\$\${balance.toStringAsFixed(2)}', style: const TextStyle(fontSize: 32, fontWeight: FontWeight.bold, color: Color(0xFFD4AF37))),
-                  const SizedBox(height: 12),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceAround,
-                    children: [
-                      _buildMetric('Equity', '\$\${equity.toStringAsFixed(2)}'),
-                      _buildMetric('Win Rate', '84.2%'),
-                      _buildMetric('Daily Profit', '+\$169.65'),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 24),
-            const Text('M1 HFT Scalping Engine', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white)),
-            const SizedBox(height: 12),
-            SwitchListTile(
-              title: const Text('Auto Trading (EA Active)'),
-              subtitle: Text(autoTrading ? 'Executing M1 candle scalps' : 'Paused'),
-              value: autoTrading,
-              activeColor: const Color(0xFFD4AF37),
-              onChanged: (val) {
-                setState(() {
-                  autoTrading = val;
-                });
-              },
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildMetric(String label, String value) {
-    return Column(
-      children: [
-        Text(label, style: const TextStyle(color: Colors.grey, fontSize: 12)),
-        const SizedBox(height: 4),
-        Text(value, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
-      ],
-    );
-  }
-}
-`;
     res.setHeader('Content-Type', 'text/plain');
-    res.send(flutterCode);
+    res.send(getFlutterCode());
   });
 
   app.get('/api/code/workflow', (req, res) => {
-    const workflowCode = `name: Build Android APK - ANWAR AI TRADING PRO
-
-on:
-  push:
-    branches: [ main ]
-  pull_request:
-    branches: [ main ]
-  workflow_dispatch:
-
-jobs:
-  build-apk:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v3
-
-      - name: Set up Java
-        uses: actions/setup-java@v3
-        with:
-          distribution: 'zulu'
-          java-version: '17'
-
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.19.x'
-          channel: 'stable'
-          cache: true
-
-      - name: Install Dependencies
-        run: flutter pub get
-
-      - name: Build APK Release
-        run: flutter build apk --release --split-per-abi
-
-      - name: Upload APK Artifact
-        uses: actions/upload-artifact@v3
-        with:
-          name: anwar-ai-trading-pro-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
-`;
     res.setHeader('Content-Type', 'text/plain');
-    res.send(workflowCode);
+    res.send(getWorkflowCode());
+  });
+
+  app.get('/api/github-files', (req, res) => {
+    const files = collectGithubProjectFiles();
+    res.json({
+      success: true,
+      totalFiles: files.length,
+      files: files.map((f) => ({
+        path: f.path,
+        size: Buffer.byteLength(f.content, 'utf8'),
+        content: f.content,
+      })),
+    });
+  });
+
+  app.get('/api/github-bundle', (req, res) => {
+    const files = collectGithubProjectFiles();
+    const zipBuffer = buildZipArchive(files.map((f) => ({ name: f.path, content: f.content })));
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="anwar-ai-trading-pro-github.zip"');
+    res.setHeader('Content-Length', String(zipBuffer.length));
+    res.send(zipBuffer);
   });
 
   const vite = await createViteServer({

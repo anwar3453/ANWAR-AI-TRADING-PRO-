@@ -1,0 +1,14 @@
+name: anwar_ai_trading_pro
+description: ANWAR AI TRADING PRO - MT5 Demo Scalping App
+publish_to: 'none'
+version: 3.5.0+1
+
+environment:
+  sdk: '>=3.2.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true

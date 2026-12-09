@@ -3,7 +3,7 @@ import {
   Activity, TrendingUp, TrendingDown, ShieldCheck, Cpu, BarChart2,
   Layers, Terminal, Lock, Power, AlertTriangle, CheckCircle2,
   RefreshCw, Sliders, Download, Square, DollarSign, Clock,
-  FileCode, Check, Eye, EyeOff, X, User, Zap
+  FileCode, Check, Eye, EyeOff, X, User, Zap, Copy, FolderGit2
 } from 'lucide-react';
 import { TradingChart, Candle, ChartIndicators } from './components/TradingChart';
 
@@ -26,6 +26,8 @@ interface PairSignal {
   sl: number;
   tp: number;
   spreadPts: number;
+  macdHist?: number;
+  setupQuality?: 'A+' | 'A' | 'WAIT';
   rationale: string;
 }
 
@@ -56,11 +58,21 @@ export default function App() {
     currentSpread: 1.2,
     marketDirection: 'BULLISH (M1 Scalp Active)',
     autoTrading: false,
+    autoLot: true,
+    autoSlTp: true,
+    autoManageAccount: true,
+    riskPercent: 1.0,
     lotSize: 0.10,
-    maxPositions: 10,
+    positionsPerTrade: 10,
+    maxPositions: 20,
+    autoScanAllPairs: true,
+    minConfidence: 80,
+    htfFilter: true,
+    useBreakEven: true,
+    useTrailingStop: true,
     maxDailyLoss: 3.0,
-    stopLossPips: 15,
-    takeProfitPips: 30,
+    stopLossPips: 18,
+    takeProfitPips: 28,
     activeSymbol: 'XAUUSD',
   });
 
@@ -80,7 +92,10 @@ export default function App() {
   const [mq5CodeContent, setMq5CodeContent] = useState('');
   const [flutterCodeContent, setFlutterCodeContent] = useState('');
   const [workflowCodeContent, setWorkflowCodeContent] = useState('');
-  const [activeCodeTab, setActiveCodeTab] = useState<'mq5' | 'flutter' | 'workflow'>('mq5');
+  const [activeCodeTab, setActiveCodeTab] = useState<'all' | 'mq5' | 'flutter' | 'workflow'>('all');
+  const [githubFiles, setGithubFiles] = useState<Array<{ path: string; size: number; content: string }>>([]);
+  const [selectedGithubFile, setSelectedGithubFile] = useState<string>('README.md');
+  const [copiedFile, setCopiedFile] = useState(false);
 
   const triggerNotification = (msg: string) => {
     setNotification(msg);
@@ -137,14 +152,21 @@ export default function App() {
 
   const fetchCodeArtifacts = useCallback(async () => {
     try {
-      const [mq5, flutter, workflow] = await Promise.all([
+      const [mq5, flutter, workflow, gh] = await Promise.all([
         fetch('/api/code/mq5').then((r) => r.text()),
         fetch('/api/code/flutter').then((r) => r.text()),
         fetch('/api/code/workflow').then((r) => r.text()),
+        fetch('/api/github-files').then((r) => r.json()).catch(() => null),
       ]);
       setMq5CodeContent(mq5);
       setFlutterCodeContent(flutter);
       setWorkflowCodeContent(workflow);
+      if (gh?.success && Array.isArray(gh.files)) {
+        setGithubFiles(gh.files);
+        setSelectedGithubFile((prev) =>
+          gh.files.some((f: { path: string }) => f.path === prev) ? prev : gh.files[0]?.path || 'README.md'
+        );
+      }
     } catch (e) {
       console.error(e);
     }
@@ -258,17 +280,26 @@ export default function App() {
 
   const executeManualTrade = async (type: 'BUY' | 'SELL', symbolOverride?: string) => {
     const targetSymbol = symbolOverride || selectedSymbol;
+    const batchCount = Math.max(1, Number(state.positionsPerTrade || 1));
     try {
       const res = await fetch('/api/execute-trade', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ symbol: targetSymbol, type, lots: state.lotSize }),
+        body: JSON.stringify({
+          symbol: targetSymbol,
+          type,
+          lots: state.lotSize,
+          count: batchCount,
+        }),
       });
       const data = await res.json();
       if (data.success) {
         setOpenPositions(data.openPositions);
         setState(data.state);
-        triggerNotification(`Opened ${type} ${targetSymbol} @ ${data.position.openPrice} (${state.lotSize} lots)`);
+        const openedCount = data.count || data.positions?.length || 1;
+        triggerNotification(
+          `Opened ${openedCount}x ${type} ${targetSymbol} @ ${data.position.openPrice} (${data.position.lots} lots each)`
+        );
       } else {
         triggerNotification(data.message || 'Trade rejected');
       }
@@ -510,7 +541,7 @@ export default function App() {
             { id: 'risk', label: 'Risk Management', icon: ShieldCheck },
             { id: 'mt5', label: 'MT5 Connection', icon: Terminal },
             { id: 'account', label: 'Account Settings', icon: User },
-            { id: 'code', label: 'EA & Flutter Code', icon: FileCode },
+            { id: 'code', label: 'GitHub Bundle (All Files)', icon: FolderGit2 },
           ].map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;
@@ -614,13 +645,13 @@ export default function App() {
                           onClick={() => executeManualTrade('BUY', sig.symbol)}
                           className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold cursor-pointer"
                         >
-                          BUY
+                          BUY x{state.positionsPerTrade ?? 10}
                         </button>
                         <button
                           onClick={() => executeManualTrade('SELL', sig.symbol)}
                           className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold cursor-pointer"
                         >
-                          SELL
+                          SELL x{state.positionsPerTrade ?? 10}
                         </button>
                       </div>
                     </div>
@@ -683,60 +714,133 @@ export default function App() {
           {activeTab === 'chart' && (
             <div className="space-y-3">
               {/* Control Bar */}
-              <div className="bg-[#131722] border border-[#2A2E39] rounded-2xl p-3 flex flex-wrap items-center gap-2">
-                <button
-                  onClick={toggleAutoTrading}
-                  className={`px-3 py-2 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer ${
-                    state.autoTrading ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40' : 'bg-[#0d111a] text-gray-300 border border-gray-700'
-                  }`}
-                >
-                  <Power className="w-3.5 h-3.5" />
-                  {state.autoTrading ? 'AUTO: ON' : 'AUTO: OFF'}
-                </button>
-
-                <button
-                  onClick={emergencyStop}
-                  className="px-3 py-2 rounded-xl text-[11px] font-bold bg-rose-600 hover:bg-rose-700 text-white flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Square className="w-3 h-3 fill-current" /> EMERGENCY STOP
-                </button>
-
-                <button
-                  onClick={closeAllPositions}
-                  className="px-3 py-2 rounded-xl text-[11px] font-bold bg-[#0d111a] hover:bg-gray-800 text-gray-200 border border-gray-700 flex items-center gap-1.5 cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" /> CLOSE ALL ({openPositions.length})
-                </button>
-
-                <button
-                  onClick={() => executeManualTrade('BUY')}
-                  className="px-3 py-2 rounded-xl text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-1.5 cursor-pointer"
-                >
-                  <TrendingUp className="w-3.5 h-3.5" /> BUY ({state.lotSize})
-                </button>
-
-                <button
-                  onClick={() => executeManualTrade('SELL')}
-                  className="px-3 py-2 rounded-xl text-[11px] font-bold bg-rose-600 hover:bg-rose-700 text-white flex items-center gap-1.5 cursor-pointer"
-                >
-                  <TrendingDown className="w-3.5 h-3.5" /> SELL ({state.lotSize})
-                </button>
-
-                <button
-                  onClick={depositDemo}
-                  className="px-3 py-2 rounded-xl text-[11px] font-bold bg-[#0d111a] hover:bg-gray-800 text-[#D4AF37] border border-[#D4AF37]/40 flex items-center gap-1.5 cursor-pointer"
-                >
-                  <DollarSign className="w-3.5 h-3.5" /> +$1,000 DEMO
-                </button>
-
-                <div className="flex bg-[#0d111a] rounded-xl p-0.5 border border-gray-700 ml-auto">
-                  <button className="px-2.5 py-1 rounded-lg bg-blue-600 text-white font-bold text-[10px]">DEMO</button>
+              <div className="bg-[#131722] border border-[#2A2E39] rounded-2xl p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
-                    onClick={() => triggerNotification('Real account is locked in Demo Mode')}
-                    className="px-2.5 py-1 rounded-lg text-gray-400 font-bold text-[10px] hover:text-white cursor-pointer"
+                    onClick={toggleAutoTrading}
+                    className={`px-3 py-2 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer ${
+                      state.autoTrading ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40' : 'bg-[#0d111a] text-gray-300 border border-gray-700'
+                    }`}
                   >
-                    REAL
+                    <Power className="w-3.5 h-3.5" />
+                    {state.autoTrading ? 'AUTO: ON' : 'AUTO: OFF'}
                   </button>
+
+                  <button
+                    onClick={emergencyStop}
+                    className="px-3 py-2 rounded-xl text-[11px] font-bold bg-rose-600 hover:bg-rose-700 text-white flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Square className="w-3 h-3 fill-current" /> EMERGENCY STOP
+                  </button>
+
+                  <button
+                    onClick={closeAllPositions}
+                    className="px-3 py-2 rounded-xl text-[11px] font-bold bg-[#0d111a] hover:bg-gray-800 text-gray-200 border border-gray-700 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" /> CLOSE ALL ({openPositions.length})
+                  </button>
+
+                  <button
+                    onClick={() => executeManualTrade('BUY')}
+                    className="px-3 py-2 rounded-xl text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <TrendingUp className="w-3.5 h-3.5" /> BUY x{state.positionsPerTrade ?? 10} ({Number(state.lotSize).toFixed(2)})
+                  </button>
+
+                  <button
+                    onClick={() => executeManualTrade('SELL')}
+                    className="px-3 py-2 rounded-xl text-[11px] font-bold bg-rose-600 hover:bg-rose-700 text-white flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <TrendingDown className="w-3.5 h-3.5" /> SELL x{state.positionsPerTrade ?? 10} ({Number(state.lotSize).toFixed(2)})
+                  </button>
+
+                  <button
+                    onClick={depositDemo}
+                    className="px-3 py-2 rounded-xl text-[11px] font-bold bg-[#0d111a] hover:bg-gray-800 text-[#D4AF37] border border-[#D4AF37]/40 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <DollarSign className="w-3.5 h-3.5" /> +$1,000 DEMO
+                  </button>
+
+                  <div className="flex bg-[#0d111a] rounded-xl p-0.5 border border-gray-700 ml-auto">
+                    <button className="px-2.5 py-1 rounded-lg bg-blue-600 text-white font-bold text-[10px]">DEMO</button>
+                    <button
+                      onClick={() => triggerNotification('Real account is locked in Demo Mode')}
+                      className="px-2.5 py-1 rounded-lg text-gray-400 font-bold text-[10px] hover:text-white cursor-pointer"
+                    >
+                      REAL
+                    </button>
+                  </div>
+                </div>
+
+                {/* Auto Lot & Simultaneous Position Batch Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#2A2E39]">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      onClick={() => updateSettings({ autoLot: !state.autoLot })}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer border flex items-center gap-1.5 ${
+                        state.autoLot
+                          ? 'bg-[#D4AF37]/20 text-[#F3E5AB] border-[#D4AF37]/50'
+                          : 'bg-[#0d111a] text-gray-300 border-gray-700'
+                      }`}
+                    >
+                      <Sliders className="w-3 h-3 text-[#D4AF37]" />
+                      {state.autoLot ? `AUTO LOT: ${Number(state.lotSize).toFixed(2)}` : 'MANUAL LOT'}
+                    </button>
+
+                    <div className="flex items-center bg-[#0d111a] border border-gray-700 rounded-lg overflow-hidden">
+                      <button
+                        onClick={() =>
+                          updateSettings({
+                            autoLot: false,
+                            lotSize: Math.max(0.01, Number((Number(state.lotSize) - 0.05).toFixed(2))),
+                          })
+                        }
+                        className="px-2 py-1 text-xs font-bold text-gray-300 hover:bg-gray-800 cursor-pointer"
+                      >
+                        -
+                      </button>
+                      <span className="px-2 text-[11px] font-mono font-bold text-white">
+                        {Number(state.lotSize).toFixed(2)}
+                      </span>
+                      <button
+                        onClick={() =>
+                          updateSettings({
+                            autoLot: false,
+                            lotSize: Math.min(5.0, Number((Number(state.lotSize) + 0.05).toFixed(2))),
+                          })
+                        }
+                        className="px-2 py-1 text-xs font-bold text-gray-300 hover:bg-gray-800 cursor-pointer"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] font-bold text-gray-400 uppercase">Positions:</span>
+                    {[1, 3, 5, 10, 15, 20].map((cnt) => (
+                      <button
+                        key={cnt}
+                        onClick={() => updateSettings({ positionsPerTrade: cnt })}
+                        className={`px-2 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                          Number(state.positionsPerTrade) === cnt
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-[#0d111a] text-gray-400 border border-gray-700 hover:text-white'
+                        }`}
+                      >
+                        {cnt}
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      min={1}
+                      max={50}
+                      value={state.positionsPerTrade ?? 10}
+                      onChange={(e) => updateSettings({ positionsPerTrade: e.target.value })}
+                      className="w-12 bg-[#0d111a] border border-gray-700 rounded-lg px-1.5 py-1 text-[11px] font-mono text-white text-center"
+                      aria-label="Custom positions count"
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -810,32 +914,50 @@ export default function App() {
                     <div>
                       <div className="text-lg font-black text-white flex items-center gap-2">
                         <span>{indicators?.signal || activeSignal?.signal || 'HOLD'}</span>
-                        <span className="text-[11px] font-mono text-gray-400">({indicators?.direction || activeSignal?.direction || 'NEUTRAL'})</span>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                            (indicators?.setupQuality || activeSignal?.setupQuality) === 'A+'
+                              ? 'bg-amber-500/20 text-[#F3E5AB] border border-[#D4AF37]/40'
+                              : (indicators?.setupQuality || activeSignal?.setupQuality) === 'A'
+                                ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                                : 'bg-gray-700/40 text-gray-300 border border-gray-600/40'
+                          }`}
+                        >
+                          {(indicators?.setupQuality || activeSignal?.setupQuality || 'WAIT') === 'WAIT'
+                            ? 'FILTERED (WAIT)'
+                            : `${indicators?.setupQuality || activeSignal?.setupQuality} SNIPER`}
+                        </span>
                       </div>
-                      <div className="text-[11px] text-gray-400">EMA 9/21/50 + RSI(14) + ATR(14)</div>
+                      <div className="text-[11px] text-gray-400">
+                        EMA 9/21/50 + MACD + RSI(14) + 5m HTF · Min {state.minConfidence ?? 80}%
+                      </div>
                     </div>
                   </div>
                   <div className="text-right">
-                    <div className="text-[11px] text-gray-400">Confidence</div>
-                    <div className="text-lg font-black text-blue-400">{indicators?.confidence || activeSignal?.confidence || 50}%</div>
+                    <div className="text-[11px] text-gray-400">Confluence</div>
+                    <div className="text-lg font-black text-blue-400">{indicators?.confidence ?? activeSignal?.confidence ?? 0}%</div>
                   </div>
                 </div>
 
                 <div className="grid grid-cols-3 gap-2.5">
                   <div className="p-3 bg-[#0d111a] rounded-xl border border-[#2A2E39]">
-                    <div className="text-[10px] text-gray-400">Entry</div>
+                    <div className="text-[10px] text-gray-400">EMA 9 Entry</div>
                     <div className="text-xs sm:text-sm font-bold font-mono text-white mt-0.5">
                       {displayPrice ? displayPrice.toFixed(displayDecimals) : '-'}
                     </div>
                   </div>
                   <div className="p-3 bg-[#0d111a] rounded-xl border border-[#2A2E39]">
-                    <div className="text-[10px] text-gray-400">Stop Loss</div>
+                    <div className="text-[10px] text-gray-400">
+                      {state.autoSlTp ? 'Auto SL (EMA 50)' : 'Stop Loss'}
+                    </div>
                     <div className="text-xs sm:text-sm font-bold font-mono text-rose-400 mt-0.5">
                       {indicators ? indicators.sl.toFixed(displayDecimals) : '-'}
                     </div>
                   </div>
                   <div className="p-3 bg-[#0d111a] rounded-xl border border-[#2A2E39]">
-                    <div className="text-[10px] text-gray-400">Take Profit</div>
+                    <div className="text-[10px] text-gray-400">
+                      {state.autoSlTp ? 'Auto TP (1:2)' : 'Take Profit'}
+                    </div>
                     <div className="text-xs sm:text-sm font-bold font-mono text-emerald-400 mt-0.5">
                       {indicators ? indicators.tp.toFixed(displayDecimals) : '-'}
                     </div>
@@ -847,6 +969,7 @@ export default function App() {
                     EMA9/21/50: {indicators ? `${indicators.ema9.toFixed(displayDecimals)} / ${indicators.ema21.toFixed(displayDecimals)} / ${indicators.ema50.toFixed(displayDecimals)}` : '-'}
                   </span>
                   <span>RSI(14): {indicators?.rsi ?? '-'}</span>
+                  <span>MACD: {indicators?.macdHist ?? '-'}</span>
                   <span>ATR(14): {indicators ? indicators.atr.toFixed(displayDecimals) : '-'}</span>
                 </div>
 
@@ -856,15 +979,19 @@ export default function App() {
                   </div>
                 )}
 
-                {indicators && indicators.signal !== 'HOLD' && (
+                {indicators && indicators.signal !== 'HOLD' ? (
                   <button
                     onClick={() => executeManualTrade(indicators.signal as 'BUY' | 'SELL')}
                     className={`w-full py-3 rounded-xl font-bold text-xs text-white cursor-pointer shadow-lg flex items-center justify-center gap-2 ${
                       indicators.signal === 'BUY' ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-rose-600 hover:bg-rose-700'
                     }`}
                   >
-                    <Zap className="w-4 h-4" /> Execute {indicators.signal} Signal on {selectedSymbol} @ {displayPrice.toFixed(displayDecimals)}
+                    <Zap className="w-4 h-4" /> Execute {indicators.setupQuality || 'A'} {indicators.signal} x{state.positionsPerTrade ?? 10} on {selectedSymbol} @ {displayPrice.toFixed(displayDecimals)}
                   </button>
+                ) : (
+                  <div className="w-full py-2.5 px-3 rounded-xl bg-[#0d111a] border border-gray-800 text-center text-[11px] text-amber-300 font-semibold">
+                    High Win-Rate Filter Active: Waiting for A+ Signal ({indicators?.confidence ?? 0}% / {state.minConfidence ?? 80}% required)
+                  </div>
                 )}
               </div>
             </div>
@@ -952,13 +1079,13 @@ export default function App() {
                           onClick={() => executeManualTrade('BUY', sig.symbol)}
                           className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
                         >
-                          BUY
+                          BUY x{state.positionsPerTrade ?? 10}
                         </button>
                         <button
                           onClick={() => executeManualTrade('SELL', sig.symbol)}
                           className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
                         >
-                          SELL
+                          SELL x{state.positionsPerTrade ?? 10}
                         </button>
                       </div>
                     </div>
@@ -1120,47 +1247,213 @@ export default function App() {
                 <Sliders className="w-5 h-5 text-[#D4AF37]" /> M1 Scalping Strategy Settings
               </h3>
               <div className="space-y-4">
-                <div>
-                  <label className="text-xs text-gray-400 block mb-1 font-medium">Lot Size (0.01 - 5.00)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    max="5.00"
-                    value={state.lotSize}
-                    onChange={(e) => updateSettings({ lotSize: e.target.value })}
-                    className="w-full bg-[#0d111a] border border-gray-700 rounded-xl px-4 py-3 text-white text-sm"
-                  />
+                <div className="flex items-center justify-between p-4 bg-[#0d111a] border border-[#2A2E39] rounded-xl">
+                  <div>
+                    <div className="text-sm font-bold text-white">Auto Dynamic Lot Sizing</div>
+                    <div className="text-xs text-gray-400">Bot automatically increases or reduces lot based on equity, ATR & confidence</div>
+                  </div>
+                  <button
+                    onClick={() => updateSettings({ autoLot: !state.autoLot })}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                      state.autoLot ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40' : 'bg-[#1E222D] text-gray-300 border border-gray-700'
+                    }`}
+                  >
+                    {state.autoLot ? 'AUTO ON' : 'MANUAL'}
+                  </button>
                 </div>
+
+                {state.autoLot ? (
+                  <div>
+                    <label className="text-xs text-gray-400 block mb-1 font-medium">
+                      Auto Lot Risk % per Cycle (Current Auto Lot: {Number(state.lotSize).toFixed(2)})
+                    </label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0.2"
+                      max="5.0"
+                      value={state.riskPercent ?? 1.0}
+                      onChange={(e) => updateSettings({ riskPercent: e.target.value })}
+                      className="w-full bg-[#0d111a] border border-gray-700 rounded-xl px-4 py-3 text-white text-sm"
+                    />
+                  </div>
+                ) : (
+                  <div>
+                    <label className="text-xs text-gray-400 block mb-1 font-medium">Manual Lot Size (0.01 - 5.00)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      max="5.00"
+                      value={state.lotSize}
+                      onChange={(e) => updateSettings({ autoLot: false, lotSize: e.target.value })}
+                      className="w-full bg-[#0d111a] border border-gray-700 rounded-xl px-4 py-3 text-white text-sm"
+                    />
+                  </div>
+                )}
+
                 <div>
-                  <label className="text-xs text-gray-400 block mb-1 font-medium">Max Positions Per Candle (1 - 10)</label>
+                  <label className="text-xs text-gray-400 block mb-1 font-medium">
+                    Simultaneous Positions Per Entry (1 - 50)
+                  </label>
+                  <div className="flex flex-wrap gap-1.5 mb-2">
+                    {[1, 3, 5, 10, 15, 20, 30].map((cnt) => (
+                      <button
+                        key={cnt}
+                        onClick={() => updateSettings({ positionsPerTrade: cnt })}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                          Number(state.positionsPerTrade) === cnt
+                            ? 'bg-[#D4AF37] text-[#0A0B0E]'
+                            : 'bg-[#0d111a] text-gray-300 border border-gray-700'
+                        }`}
+                      >
+                        {cnt} Positions
+                      </button>
+                    ))}
+                  </div>
                   <input
                     type="number"
                     min="1"
-                    max="10"
+                    max="50"
+                    value={state.positionsPerTrade ?? 10}
+                    onChange={(e) => updateSettings({ positionsPerTrade: e.target.value })}
+                    className="w-full bg-[#0d111a] border border-gray-700 rounded-xl px-4 py-3 text-white text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs text-gray-400 block mb-1 font-medium">Max Total Open Positions Limit (1 - 50)</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="50"
                     value={state.maxPositions}
                     onChange={(e) => updateSettings({ maxPositions: e.target.value })}
                     className="w-full bg-[#0d111a] border border-gray-700 rounded-xl px-4 py-3 text-white text-sm"
                   />
                 </div>
-                <div>
-                  <label className="text-xs text-gray-400 block mb-1 font-medium">Stop Loss (Pips)</label>
-                  <input
-                    type="number"
-                    value={state.stopLossPips}
-                    onChange={(e) => updateSettings({ stopLossPips: e.target.value })}
-                    className="w-full bg-[#0d111a] border border-gray-700 rounded-xl px-4 py-3 text-white text-sm"
-                  />
+
+                <div className="flex items-center justify-between p-4 bg-[#0d111a] border border-[#2A2E39] rounded-xl">
+                  <div>
+                    <div className="text-sm font-bold text-white">All-Pairs Signal Scanner</div>
+                    <div className="text-xs text-gray-400">Auto-pick strongest A+ setup across XAUUSD, BTCUSD, ETHUSD, Forex & Silver</div>
+                  </div>
+                  <button
+                    onClick={() => updateSettings({ autoScanAllPairs: !state.autoScanAllPairs })}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                      state.autoScanAllPairs ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40' : 'bg-[#1E222D] text-gray-300 border border-gray-700'
+                    }`}
+                  >
+                    {state.autoScanAllPairs ? 'ON' : 'ACTIVE PAIR ONLY'}
+                  </button>
                 </div>
+
                 <div>
-                  <label className="text-xs text-gray-400 block mb-1 font-medium">Take Profit (Pips)</label>
-                  <input
-                    type="number"
-                    value={state.takeProfitPips}
-                    onChange={(e) => updateSettings({ takeProfitPips: e.target.value })}
-                    className="w-full bg-[#0d111a] border border-gray-700 rounded-xl px-4 py-3 text-white text-sm"
-                  />
+                  <label className="text-xs text-gray-400 block mb-1.5 font-medium">
+                    High Win-Rate A+ Signal Quality Filter (Min Confidence: {state.minConfidence ?? 80}%)
+                  </label>
+                  <div className="grid grid-cols-4 gap-2">
+                    {[
+                      { val: 75, label: '75% Balanced' },
+                      { val: 80, label: '80% A+ (Rec)' },
+                      { val: 85, label: '85% Sniper' },
+                      { val: 90, label: '90% Ultra' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.val}
+                        onClick={() => updateSettings({ minConfidence: opt.val })}
+                        className={`py-2 px-2 rounded-xl text-[11px] font-bold cursor-pointer ${
+                          Number(state.minConfidence ?? 80) === opt.val
+                            ? 'bg-[#D4AF37] text-[#0A0B0E]'
+                            : 'bg-[#0d111a] text-gray-300 border border-gray-700'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    onClick={() => updateSettings({ autoSlTp: !state.autoSlTp })}
+                    className={`p-3.5 rounded-xl border text-left cursor-pointer ${
+                      state.autoSlTp ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300' : 'bg-[#0d111a] border-gray-700 text-gray-400'
+                    }`}
+                  >
+                    <div className="text-xs font-bold">Auto SL (EMA 50) &amp; Auto TP (1:2)</div>
+                    <div className="text-[11px] mt-0.5">
+                      {state.autoSlTp ? 'ON — SL beyond EMA 50, TP auto 2x' : 'OFF — Manual Pips'}
+                    </div>
+                  </button>
+
+                  <button
+                    onClick={() => updateSettings({ autoManageAccount: !state.autoManageAccount })}
+                    className={`p-3.5 rounded-xl border text-left cursor-pointer ${
+                      state.autoManageAccount ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300' : 'bg-[#0d111a] border-gray-700 text-gray-400'
+                    }`}
+                  >
+                    <div className="text-xs font-bold">Auto Account Risk Manager</div>
+                    <div className="text-[11px] mt-0.5">
+                      {state.autoManageAccount ? 'ON — Risk-based Lot + Drawdown Guard' : 'OFF'}
+                    </div>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <button
+                    onClick={() => updateSettings({ htfFilter: !state.htfFilter })}
+                    className={`p-3 rounded-xl border text-left cursor-pointer ${
+                      state.htfFilter ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300' : 'bg-[#0d111a] border-gray-700 text-gray-400'
+                    }`}
+                  >
+                    <div className="text-xs font-bold">5m HTF Trend Filter</div>
+                    <div className="text-[11px] mt-0.5">{state.htfFilter ? 'ON (No Counter-Trend)' : 'OFF'}</div>
+                  </button>
+
+                  <button
+                    onClick={() => updateSettings({ useBreakEven: !state.useBreakEven })}
+                    className={`p-3 rounded-xl border text-left cursor-pointer ${
+                      state.useBreakEven ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300' : 'bg-[#0d111a] border-gray-700 text-gray-400'
+                    }`}
+                  >
+                    <div className="text-xs font-bold">Auto Break-Even Lock</div>
+                    <div className="text-[11px] mt-0.5">{state.useBreakEven ? 'ON (@ 35% TP)' : 'OFF'}</div>
+                  </button>
+
+                  <button
+                    onClick={() => updateSettings({ useTrailingStop: !state.useTrailingStop })}
+                    className={`p-3 rounded-xl border text-left cursor-pointer ${
+                      state.useTrailingStop ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300' : 'bg-[#0d111a] border-gray-700 text-gray-400'
+                    }`}
+                  >
+                    <div className="text-xs font-bold">Profit Trailing Stop</div>
+                    <div className="text-[11px] mt-0.5">{state.useTrailingStop ? 'ON (@ 55% TP)' : 'OFF'}</div>
+                  </button>
+                </div>
+
+                {!state.autoSlTp && (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="text-xs text-gray-400 block mb-1 font-medium">Manual Stop Loss (Pips)</label>
+                      <input
+                        type="number"
+                        value={state.stopLossPips}
+                        onChange={(e) => updateSettings({ stopLossPips: e.target.value })}
+                        className="w-full bg-[#0d111a] border border-gray-700 rounded-xl px-4 py-3 text-white text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs text-gray-400 block mb-1 font-medium">Manual Take Profit (Pips)</label>
+                      <input
+                        type="number"
+                        value={state.takeProfitPips}
+                        onChange={(e) => updateSettings({ takeProfitPips: e.target.value })}
+                        className="w-full bg-[#0d111a] border border-gray-700 rounded-xl px-4 py-3 text-white text-sm"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -1169,7 +1462,7 @@ export default function App() {
           {activeTab === 'risk' && (
             <div className="max-w-2xl bg-[#131722] border border-[#2A2E39] rounded-2xl p-6 space-y-5">
               <h3 className="text-lg font-bold text-white flex items-center gap-2">
-                <ShieldCheck className="w-5 h-5 text-[#D4AF37]" /> Risk Management & Protection
+                <ShieldCheck className="w-5 h-5 text-[#D4AF37]" /> Risk Management &amp; Protection
               </h3>
               <div className="space-y-4">
                 <div>
@@ -1184,10 +1477,11 @@ export default function App() {
                 </div>
                 <div className="p-4 bg-emerald-500/10 border border-emerald-500/30 rounded-xl space-y-1.5 text-xs text-gray-300">
                   <div className="font-bold text-emerald-400 uppercase">Active Protections</div>
-                  <div>• Max 10 positions per M1 candle, same direction, unique timestamp</div>
-                  <div>• Zero Grid / Zero Martingale</div>
-                  <div>• Automatic Stop Loss, Take Profit, Break-even & Trailing Stop</div>
-                  <div>• Netting mode info: Multiple same-direction orders may merge on netting brokers</div>
+                  <div>• EMA 9 Entry + Automatic SL beyond EMA 50 &amp; 1:2 TP ({state.autoSlTp ? 'ACTIVE' : 'MANUAL'})</div>
+                  <div>• Autonomous Account Manager: {state.autoManageAccount ? `ACTIVE (${state.riskPercent ?? 1.0}% batch risk + ${state.maxDailyLoss}% daily guard)` : 'OFF'}</div>
+                  <div>• A+ Confluence Sniper Filter: only trades setups &gt;= {state.minConfidence ?? 80}% (EMA 9/21/50 + MACD + RSI + 5m HTF)</div>
+                  <div>• Simultaneous entry engine: opens {state.positionsPerTrade ?? 10} positions together (up to {state.maxPositions} max)</div>
+                  <div>• Automatic Break-Even Lock (@ 35% TP) &amp; Trailing Stop (@ 55% TP)</div>
                 </div>
               </div>
             </div>
@@ -1255,17 +1549,111 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB: SOURCE CODE DELIVERABLES */}
-          {activeTab === 'code' && (
-            <div className="bg-[#131722] border border-[#2A2E39] rounded-2xl p-4 sm:p-6 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h3 className="text-lg font-bold text-white flex items-center gap-2">
-                    <FileCode className="w-5 h-5 text-[#D4AF37]" /> Complete Source Code Deliverables
-                  </h3>
-                  <p className="text-xs text-gray-400">MQL5 Expert Advisor, Flutter App, and GitHub Actions APK Workflow.</p>
+          {/* TAB: GITHUB REPO & ALL SOURCE CODE DELIVERABLES */}
+          {activeTab === 'code' && (() => {
+            const activeFileObj =
+              githubFiles.find((f) => f.path === selectedGithubFile) || githubFiles[0] || null;
+            const displayedCode =
+              activeCodeTab === 'all'
+                ? activeFileObj?.content || ''
+                : activeCodeTab === 'mq5'
+                  ? mq5CodeContent
+                  : activeCodeTab === 'flutter'
+                    ? flutterCodeContent
+                    : workflowCodeContent;
+            const displayedName =
+              activeCodeTab === 'all'
+                ? activeFileObj?.path || 'README.md'
+                : activeCodeTab === 'mq5'
+                  ? 'mt5/AnwarAIScalper.mq5'
+                  : activeCodeTab === 'flutter'
+                    ? 'flutter_app/lib/main.dart'
+                    : '.github/workflows/build-apk.yml';
+
+            const handleCopyCode = async () => {
+              if (!displayedCode) return;
+              try {
+                await navigator.clipboard.writeText(displayedCode);
+                setCopiedFile(true);
+                triggerNotification(`Copied ${displayedName}`);
+                setTimeout(() => setCopiedFile(false), 2000);
+              } catch {
+                triggerNotification('Copy failed — use Download .zip instead.');
+              }
+            };
+
+            const handleDownloadSingleFile = () => {
+              const blob = new Blob([displayedCode], { type: 'text/plain;charset=utf-8' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = displayedName.split('/').pop() || 'file.txt';
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              URL.revokeObjectURL(url);
+            };
+
+            return (
+              <div className="bg-[#131722] border border-[#2A2E39] rounded-2xl p-4 sm:p-6 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#2A2E39]">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                        <FolderGit2 className="w-5 h-5 text-[#D4AF37]" /> All Project Files — GitHub Ready Bundle
+                      </h3>
+                      <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 text-[11px] font-bold">
+                        {githubFiles.length} files ready for GitHub
+                      </span>
+                    </div>
+                    <p className="text-xs text-gray-400 mt-1">
+                      Complete React + Express terminal, MQL5 EA, Flutter Android app, and GitHub Actions workflow bundled in one archive.
+                    </p>
+                  </div>
+
+                  <a
+                    href="/api/github-bundle"
+                    download="anwar-ai-trading-pro-github.zip"
+                    onClick={() => triggerNotification('Downloading complete GitHub .zip archive...')}
+                    className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#D4AF37] to-[#AA8C2C] text-[#0A0B0E] font-extrabold text-xs flex items-center justify-center gap-2 shadow-lg hover:brightness-110 transition-all shrink-0 cursor-pointer"
+                  >
+                    <Download className="w-4 h-4" /> Download All Files (.zip for GitHub)
+                  </a>
                 </div>
+
+                {/* Quick GitHub Push Guide */}
+                <div className="bg-[#0d111a] border border-[#2A2E39] rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="text-[11px] font-bold text-[#D4AF37]">Quick GitHub Upload Commands (unzip then run):</div>
+                    <code className="block text-[11px] font-mono text-gray-300 break-all">
+                      git init &amp;&amp; git add . &amp;&amp; git commit -m &quot;ANWAR AI TRADING PRO&quot; &amp;&amp; git branch -M main &amp;&amp; git push -u origin main
+                    </code>
+                  </div>
+                  <button
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(
+                          'git init && git add . && git commit -m "ANWAR AI TRADING PRO" && git branch -M main && git push -u origin main'
+                        );
+                        triggerNotification('GitHub commands copied!');
+                      } catch {
+                        triggerNotification('Unable to copy automatically.');
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#1E222D] hover:bg-[#2A2E39] text-gray-200 text-[11px] font-bold flex items-center gap-1.5 shrink-0 cursor-pointer self-start sm:self-center"
+                  >
+                    <Copy className="w-3.5 h-3.5 text-[#D4AF37]" /> Copy Git Cmds
+                  </button>
+                </div>
+
+                {/* Filter Tabs */}
                 <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={() => setActiveCodeTab('all')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${activeCodeTab === 'all' ? 'bg-[#D4AF37] text-[#0A0B0E]' : 'bg-[#0d111a] text-gray-300'}`}
+                  >
+                    All Project Files ({githubFiles.length})
+                  </button>
                   <button
                     onClick={() => setActiveCodeTab('mq5')}
                     className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${activeCodeTab === 'mq5' ? 'bg-[#D4AF37] text-[#0A0B0E]' : 'bg-[#0d111a] text-gray-300'}`}
@@ -1285,36 +1673,75 @@ export default function App() {
                     GitHub Actions
                   </button>
                 </div>
-              </div>
 
-              <div className="relative">
-                <div className="absolute top-3 right-3">
-                  <a
-                    href={`/api/code/${activeCodeTab}`}
-                    download={activeCodeTab === 'mq5' ? 'AnwarAIScalper.mq5' : activeCodeTab === 'flutter' ? 'main.dart' : 'android_apk_build.yml'}
-                    className="px-3 py-1.5 rounded-lg bg-[#D4AF37] text-[#0A0B0E] font-bold text-xs flex items-center gap-1.5"
-                  >
-                    <Download className="w-3.5 h-3.5" /> Download
-                  </a>
+                <div className={`grid gap-4 ${activeCodeTab === 'all' ? 'grid-cols-1 lg:grid-cols-12' : 'grid-cols-1'}`}>
+                  {activeCodeTab === 'all' && (
+                    <div className="lg:col-span-4 bg-[#0A0B0E] border border-gray-800 rounded-xl p-2.5 max-h-96 overflow-y-auto space-y-1">
+                      <div className="text-[10px] uppercase tracking-wider text-gray-400 font-bold px-2 py-1">
+                        Repository Files ({githubFiles.length})
+                      </div>
+                      {githubFiles.map((f) => {
+                        const isSel = selectedGithubFile === f.path;
+                        return (
+                          <button
+                            key={f.path}
+                            onClick={() => setSelectedGithubFile(f.path)}
+                            className={`w-full text-left px-2.5 py-2 rounded-lg text-xs flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                              isSel
+                                ? 'bg-[#D4AF37]/20 text-[#F3E5AB] border border-[#D4AF37]/40 font-bold'
+                                : 'text-gray-300 hover:bg-[#1E222D]'
+                            }`}
+                          >
+                            <span className="truncate font-mono text-[11px]">{f.path}</span>
+                            <span className="text-[10px] text-gray-500 shrink-0">
+                              {f.size > 1024 ? `${(f.size / 1024).toFixed(1)} KB` : `${f.size} B`}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className={`${activeCodeTab === 'all' ? 'lg:col-span-8' : ''} flex flex-col bg-[#0A0B0E] border border-gray-800 rounded-xl overflow-hidden`}>
+                    <div className="px-3 py-2 bg-[#111520] border-b border-gray-800 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-mono text-[#F3E5AB] truncate">{displayedName}</span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={handleCopyCode}
+                          className="px-2.5 py-1 rounded-lg bg-[#1E222D] hover:bg-[#2A2E39] text-gray-200 font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                        >
+                          {copiedFile ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedFile ? 'Copied' : 'Copy File'}
+                        </button>
+                        <button
+                          onClick={handleDownloadSingleFile}
+                          className="px-2.5 py-1 rounded-lg bg-[#D4AF37] text-[#0A0B0E] font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" /> Save File
+                        </button>
+                      </div>
+                    </div>
+                    <pre className="p-4 overflow-auto text-xs font-mono text-gray-300 h-80 sm:h-96">
+                      {displayedCode}
+                    </pre>
+                  </div>
                 </div>
-                <pre className="bg-[#0A0B0E] border border-gray-800 rounded-xl p-4 overflow-x-auto text-xs font-mono text-gray-300 h-80">
-                  {activeCodeTab === 'mq5' ? mq5CodeContent : activeCodeTab === 'flutter' ? flutterCodeContent : workflowCodeContent}
-                </pre>
               </div>
-            </div>
-          )}
+            );
+          })()}
         </main>
       </div>
 
       {/* Mobile Bottom Navigation Bar (9:16 Android friendly) */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#131722] border-t border-[#2A2E39] flex items-center justify-around px-1 py-1.5">
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#131722] border-t border-[#2A2E39] flex items-center justify-between px-1 py-1.5">
         {[
-          { id: 'dashboard', label: 'Dashboard', icon: BarChart2 },
+          { id: 'dashboard', label: 'Home', icon: BarChart2 },
           { id: 'chart', label: 'Chart', icon: TrendingUp },
           { id: 'ai_center', label: 'Signals', icon: Zap },
-          { id: 'positions', label: `Trades (${openPositions.length})`, icon: Layers },
+          { id: 'positions', label: `Trades(${openPositions.length})`, icon: Layers },
           { id: 'history', label: 'History', icon: Clock },
           { id: 'settings', label: 'Setup', icon: Sliders },
+          { id: 'code', label: 'GitHub', icon: FolderGit2 },
         ].map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
@@ -1322,12 +1749,12 @@ export default function App() {
             <button
               key={item.id}
               onClick={() => setActiveTab(item.id as any)}
-              className={`flex flex-col items-center gap-0.5 px-2.5 py-1 rounded-xl text-[10px] font-bold cursor-pointer ${
+              className={`flex-1 flex flex-col items-center gap-0.5 px-1 py-1 rounded-xl text-[9.5px] font-bold cursor-pointer ${
                 isActive ? 'text-emerald-400 bg-emerald-500/10' : 'text-gray-400'
               }`}
             >
               <Icon className="w-4 h-4" />
-              <span>{item.label}</span>
+              <span className="truncate max-w-full">{item.label}</span>
             </button>
           );
         })}
